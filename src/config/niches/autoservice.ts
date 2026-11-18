@@ -232,5 +232,10 @@ export const autoservice: NicheConfig = {
       },
       { name: 'date', label: 'Желаемая дата', type: 'date' },
     ],
+    amo: {
+      id: '1759874',
+      hash: '6a6827c2f391b2b02b63baf87706beff',
+      locale: 'ru',
+    },
   },
 };

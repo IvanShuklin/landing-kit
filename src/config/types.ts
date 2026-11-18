@@ -57,6 +57,12 @@ export interface Theme {
   darkSoft: string
 }
 
+export interface AmoFormConfig {
+  id: string
+  hash: string
+  locale?: string
+}
+
 export interface NicheConfig {
   id: string
   meta: {
@@ -115,5 +121,7 @@ export interface NicheConfig {
     successText: string
     consent: string
     fields: FormField[]
+    /** Форма из конструктора amoCRM. Если задана, показывается вместо своей формы. */
+    amo?: AmoFormConfig
   }
 }
