@@ -14,7 +14,8 @@
     h2 { font-size: 19px; margin: 28px 0 8px; }
     p { margin: 8px 0 16px; }
     label { display: block; font-weight: 600; margin-bottom: 6px; }
-    #widget-key, #test-phone { width: 100%; padding: 12px; border: 1px solid #aeb8c6; border-radius: 8px; font: inherit; }
+    #widget-key, #test-phone, #crm-json { width: 100%; padding: 12px; border: 1px solid #aeb8c6; border-radius: 8px; font: inherit; }
+    #crm-json { min-height: 100px; resize: vertical; font: 14px/1.5 monospace; }
     .test-panel { border-top: 1px solid #dfe4eb; margin-top: 26px; padding-top: 0; }
     .test-panel h2 { margin-top: 20px; }
     .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
@@ -52,6 +53,16 @@
           <button id="fill-test" type="button" disabled>Заполнить тестовыми данными</button>
         </div>
       </section>
+      <section class="test-panel" aria-labelledby="crm-heading">
+        <h2 id="crm-heading">Тестовая сделка из amoCRM</h2>
+        <p>Вставьте JSON, полученный локальным скриптом из своей тестовой сделки. Данные не сохраняются этой страницей. Токен amoCRM сюда не вводите.</p>
+        <label for="crm-json">Данные тестовой сделки (JSON)</label>
+        <textarea id="crm-json" autocomplete="off" spellcheck="false" placeholder="Вставьте JSON из PowerShell"></textarea>
+        <p class="note">Только вымышленные сведения и собственный номер. После заполнения проверьте форму, согласие и отправку вручную.</p>
+        <div class="actions">
+          <button id="fill-crm" type="button" disabled>Заполнить из amoCRM</button>
+        </div>
+      </section>
       <h2>События виджета</h2>
       <p class="note">Журнал отображает только типы событий, без содержимого заявок.</p>
       <ol id="events" aria-live="polite"></ol>
@@ -65,6 +76,8 @@
       const open = document.getElementById('open');
       const fillTest = document.getElementById('fill-test');
       const testPhone = document.getElementById('test-phone');
+      const crmInput = document.getElementById('crm-json');
+      const fillCrm = document.getElementById('fill-crm');
       const status = document.getElementById('status');
       const events = document.getElementById('events');
       const allowedEvents = new Set(['OPEN', 'CLOSE', 'SUBMIT', 'SUBMIT_SUCCESS', 'SUBMIT_ERROR']);
@@ -120,6 +133,7 @@
                 clearInterval(timer);
                 open.disabled = false;
                 fillTest.disabled = false;
+                fillCrm.disabled = false;
                 setStatus('Форма загружена. Откройте её и отправьте тестовую заявку штатным способом.', 'success');
               } else if (Date.now() - started > 15000) {
                 fail('Форма не появилась. Проверьте активность виджета, разрешённый домен, идентификатор и сетевые ошибки.');
@@ -149,8 +163,63 @@
         ].join('-');
       }
 
+      function crmValues(raw) {
+        if (raw.length > 12000) throw new Error('Слишком много данных для одной тестовой сделки.');
+        let data;
+        try { data = JSON.parse(raw); }
+        catch { throw new Error('Вставьте корректный JSON из PowerShell. Не вставляйте токен.'); }
+        if (!data || data.source !== 'amocrm-test' || !Number.isSafeInteger(data.leadId) || data.leadId <= 0 ||
+            typeof data.leadName !== 'string' || !/^тест(?:$|[\s—-])/iu.test(data.leadName)) {
+          throw new Error('Ожидается одна тестовая сделка amoCRM с названием, начинающимся на ТЕСТ.');
+        }
+        const keys = ['name', 'phone', 'car', 'reason', 'date', 'time'];
+        if (keys.some(key => typeof data[key] !== 'string' || !data[key].trim() || data[key].length > 1000)) {
+          throw new Error('В заявке отсутствуют обязательные данные или значения слишком длинные.');
+        }
+        const phone = formatPhone(data.phone);
+        if (!phone) throw new Error('Некорректный телефон тестового контакта.');
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(data.date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(data.time)) {
+          throw new Error('Неверные дата или время.');
+        }
+        const date = new Date(data.date + 'T00:00:00Z');
+        if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== data.date) {
+          throw new Error('Неверная календарная дата.');
+        }
+        return {
+          markModel: data.car.trim(),
+          reason: 'ТЕСТ DrivePro — amoCRM #' + data.leadId + ': ' + data.reason.trim(),
+          date: data.date,
+          time: data.time,
+          contragent: data.name.trim(),
+          contact: phone
+        };
+      }
+
       // Fill existing fields in the vendor's visible form after opening it.
       // No direct requests, auto-submission, CAPTCHA handling or consent changes.
+      function fillWidget(values, eventType) {
+        const widget = document.getElementById(field.value.trim());
+        const form = widget?.querySelector('.autodealer-widget-form');
+        if (!form) throw new Error('Штатная форма не найдена. Закройте подтверждение предыдущей заявки и повторите.');
+        const fields = Object.entries(values).map(([name, value]) => {
+          const input = form.querySelector('[name="' + name + '"]');
+          if (!input || input.disabled || input.readOnly) throw new Error('Поле ' + name + ' отсутствует или недоступно.');
+          return { input, name, value };
+        });
+        window.autodealer.open();
+        for (const { input, value } of fields) {
+          input.value = value;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        if (fields.some(({ input, value }) => input.value !== value)) {
+          throw new Error('Не все значения приняты формой. Проверьте поля вручную.');
+        }
+        const item = document.createElement('li');
+        item.textContent = new Date().toLocaleTimeString('ru-RU') + ' — ' + eventType + ' (6/6)';
+        events.appendChild(item);
+        setStatus('Все 6 полей заполнены. Проверьте данные в открытой форме; согласие и отправка остаются ручными.', 'success');
+      }
       fillTest.addEventListener('click', () => {
         const phone = formatPhone(testPhone.value);
         if (!phone) {
@@ -159,39 +228,24 @@
           return;
         }
         try {
-          const values = {
+          fillWidget({
             markModel: 'Toyota Camry 2020',
             reason: 'ТЕСТ DrivePro — имитация заявки из amoCRM: диагностика подвески, стук на неровностях',
             date: testDate(),
             time: '15:30',
             contragent: 'Тест CRM DrivePro',
             contact: phone
-          };
-          const widget = document.getElementById(field.value.trim());
-          const form = widget?.querySelector('.autodealer-widget-form');
-          if (!form) throw new Error('Штатная форма не найдена. Закройте подтверждение предыдущей заявки и повторите.');
-          // Validate the presence of all six fields before changing any of them.
-          const fields = Object.entries(values).map(([name, value]) => {
-            const input = form.querySelector('[name="' + name + '"]');
-            if (!input || input.disabled || input.readOnly) throw new Error('Поле ' + name + ' отсутствует или недоступно.');
-            return { input, name, value };
-          });
-          window.autodealer.open();
-          for (const { input, value } of fields) {
-            input.value = value;
-            input.dispatchEvent(new Event('input', { bubbles: true }));
-            input.dispatchEvent(new Event('change', { bubbles: true }));
-          }
-          if (fields.some(({ input, value }) => input.value !== value)) {
-            throw new Error('Не все значения приняты формой. Проверьте поля вручную.');
-          }
-          const item = document.createElement('li');
-          item.textContent = new Date().toLocaleTimeString('ru-RU') + ' — TEST_PREFILL (6/6)';
-          events.appendChild(item);
-          setStatus('Все 6 полей заполнены. Проверьте данные в открытой форме; согласие и отправка остаются ручными.', 'success');
+          }, 'TEST_PREFILL');
         } catch (error) {
           setStatus(error instanceof Error ? error.message : 'Не удалось заполнить форму.', 'error');
-          // Do not change consent or send anything even if one of the fields failed.
+        }
+      });
+      fillCrm.addEventListener('click', () => {
+        try {
+          fillWidget(crmValues(crmInput.value), 'CRM_PREFILL');
+          crmInput.value = '';
+        } catch (error) {
+          setStatus(error instanceof Error ? error.message : 'Не удалось заполнить форму.', 'error');
         }
       });
       open.addEventListener('click', () => {
