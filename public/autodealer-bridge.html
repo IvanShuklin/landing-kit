@@ -100,14 +100,18 @@
         }
       });
 
-      const operatorOrigin = 'http://127.0.0.1:3100';
+      const allowedOperatorOrigins = new Set([
+        'http://127.0.0.1:3100',
+        'https://13.143.194.137'
+      ]);
+      let operatorOrigin = null;
       const channel = 'drivepro-bridge-v1';
       let bridgeRequest = null;
       let pendingValues = null;
       let bridgeFilled = false;
 
       function reply(type) {
-        if (!bridgeRequest || !window.opener) return;
+        if (!bridgeRequest || !operatorOrigin || !window.opener) return;
         try {
           window.opener.postMessage({
             channel, type, requestId: bridgeRequest
@@ -130,8 +134,9 @@
       }
 
       window.addEventListener('message', (event) => {
-        if (event.origin !== operatorOrigin || !window.opener ||
+        if (!allowedOperatorOrigins.has(event.origin) || !window.opener ||
             event.source !== window.opener) return;
+        if (operatorOrigin && event.origin !== operatorOrigin) return;
 
         const message = event.data;
         if (!message || message.channel !== channel ||
@@ -140,6 +145,7 @@
 
         if (message.type === 'hello') {
           if (bridgeRequest && bridgeRequest !== message.requestId) return;
+          operatorOrigin = event.origin;
           bridgeRequest = message.requestId;
           reply('ready');
           return;
