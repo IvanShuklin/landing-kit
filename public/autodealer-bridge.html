@@ -109,18 +109,39 @@
       let bridgeRequest = null;
       let pendingValues = null;
       let bridgeFilled = false;
+      let bridgeFailed = false;
+      let widgetFailure = null;
 
-      function reply(type) {
+      function reply(type, code, fieldName) {
         if (!bridgeRequest || !operatorOrigin || !window.opener) return;
+        const message = { channel, type, requestId: bridgeRequest };
+        if (type === 'error') {
+          message.code = code;
+          if (['markModel', 'reason', 'date', 'time', 'contragent', 'contact'].includes(fieldName)) {
+            message.field = fieldName;
+          }
+        }
         try {
-          window.opener.postMessage({
-            channel, type, requestId: bridgeRequest
-          }, operatorOrigin);
+          window.opener.postMessage(message, operatorOrigin);
         } catch {}
       }
 
+      function failBridge(code, fieldName) {
+        if (!bridgeRequest || bridgeFailed) return;
+        bridgeFailed = true;
+        pendingValues = null;
+        reply('error', code, fieldName);
+      }
+
+      function widgetError(code, message, fieldName) {
+        const error = new Error(message);
+        error.bridgeCode = code;
+        error.bridgeField = fieldName;
+        return error;
+      }
+
       function fillPending() {
-        if (!pendingValues || fillCrm.disabled) return;
+        if (!pendingValues || fillCrm.disabled || bridgeFailed) return;
         try {
           fillWidget(pendingValues, 'BRIDGE_PREFILL');
           pendingValues = null;
@@ -129,7 +150,7 @@
         } catch (error) {
           pendingValues = null;
           setStatus(error instanceof Error ? error.message : 'Ошибка заполнения.', 'error');
-          reply('error');
+          failBridge(error?.bridgeCode || 'WIDGET_FILL_ERROR', error?.bridgeField);
         }
       }
 
@@ -153,7 +174,12 @@
 
         if (message.type !== 'payload' ||
             message.requestId !== bridgeRequest ||
-            pendingValues || bridgeFilled) return;
+            pendingValues || bridgeFilled || bridgeFailed) return;
+
+        if (widgetFailure) {
+          failBridge(widgetFailure);
+          return;
+        }
 
         try {
           pendingValues = crmValues(JSON.stringify(message.payload));
@@ -169,7 +195,7 @@
         } catch (error) {
           pendingValues = null;
           setStatus(error instanceof Error ? error.message : 'Некорректная тестовая заявка.', 'error');
-          reply('error');
+          failBridge('PAYLOAD_INVALID');
         }
       });
 
@@ -202,14 +228,19 @@
         script.charset = 'utf-8';
         let timer = null;
         let scriptTimer = null;
-        function fail(message) {
+        function fail(code, message) {
+          if (widgetFailure) return;
+          widgetFailure = code;
           clearInterval(timer);
           clearTimeout(scriptTimer);
-          setStatus(message + ' Для повторной попытки обновите страницу.', 'error');
+          pendingValues = null;
+          setStatus(message + ' Закройте форму перед повторной попыткой.', 'error');
+          failBridge(code);
         }
-        script.onerror = () => fail('Не удалось загрузить официальный скрипт.');
-        scriptTimer = setTimeout(() => fail('Загрузка скрипта не завершилась вовремя.'), 15000);
+        script.onerror = () => fail('SCRIPT_LOAD_ERROR', 'Не удалось загрузить официальный скрипт.');
+        scriptTimer = setTimeout(() => fail('SCRIPT_TIMEOUT', 'Загрузка скрипта не завершилась вовремя.'), 15000);
         script.onload = () => {
+          if (widgetFailure) return;
           clearTimeout(scriptTimer);
           try {
             if (typeof window.autodealer?.init !== 'function') throw new Error('Виджет не инициализировался');
@@ -230,11 +261,11 @@
                 } catch {}
                 fillPending();
               } else if (Date.now() - started > 15000) {
-                fail('Форма не появилась. Проверьте активность виджета, разрешённый домен, идентификатор и сетевые ошибки.');
+                fail('FORM_TIMEOUT', 'Форма не появилась. Проверьте активность виджета, разрешённый домен, идентификатор и сетевые ошибки.');
               }
             }, 200);
           } catch {
-            fail('Не удалось инициализировать виджет.');
+            fail('WIDGET_INIT_FAILED', 'Не удалось инициализировать виджет.');
           }
         };
         document.head.appendChild(script);
@@ -292,22 +323,30 @@
       // Fill existing fields in the vendor's visible form after opening it.
       // No direct requests, auto-submission, CAPTCHA handling or consent changes.
       function fillWidget(values, eventType) {
-        const widget = document.getElementById(field.value.trim());
-        const form = widget?.querySelector('.autodealer-widget-form');
-        if (!form) throw new Error('Штатная форма не найдена. Закройте подтверждение предыдущей заявки и повторите.');
-        const fields = Object.entries(values).map(([name, value]) => {
-          const input = form.querySelector('[name="' + name + '"]');
-          if (!input || input.disabled || input.readOnly) throw new Error('Поле ' + name + ' отсутствует или недоступно.');
-          return { input, name, value };
-        });
+        function getFields() {
+          const widget = document.getElementById(field.value.trim());
+          const form = widget?.querySelector('.autodealer-widget-form');
+          if (!form) throw widgetError('FORM_MISSING', 'Штатная форма не найдена. Закройте её и повторите.');
+          return Object.entries(values).map(([name, value]) => {
+            const matches = form.querySelectorAll('[name="' + name + '"]');
+            const input = matches[0];
+            if (matches.length !== 1 || typeof input.value !== 'string' ||
+                input.disabled || input.readOnly) {
+              throw widgetError('FIELD_STRUCTURE', 'Поле ' + name + ' отсутствует, неоднозначно или недоступно.', name);
+            }
+            return { input, name, value };
+          });
+        }
+        getFields();
         window.autodealer.open();
-        for (const { input, value } of fields) {
+        for (const { input, value } of getFields()) {
           input.value = value;
           input.dispatchEvent(new Event('input', { bubbles: true }));
           input.dispatchEvent(new Event('change', { bubbles: true }));
         }
-        if (fields.some(({ input, value }) => input.value !== value)) {
-          throw new Error('Не все значения приняты формой. Проверьте поля вручную.');
+        const mismatch = getFields().find(({ input, value }) => input.value !== value);
+        if (mismatch) {
+          throw widgetError('FIELD_VALUE_MISMATCH', 'Форма не приняла значение поля ' + mismatch.name + '. Не отправляйте частично заполненную форму.', mismatch.name);
         }
         const item = document.createElement('li');
         item.textContent = new Date().toLocaleTimeString('ru-RU') + ' — ' + eventType + ' (6/6)';
